@@ -31,43 +31,26 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { FormEvent, PointerEvent as ReactPointerEvent, useEffect, useState, useSyncExternalStore } from "react";
-
-type ColumnId = "queued" | "active" | "completed";
-type Priority = "Critical" | "High" | "Normal";
-type Task = {
-  id: string;
-  title: string;
-  details: string;
-  assignee: string;
-  avatarColor: string;
-  priority: Priority;
-  durationMinutes: number;
-  remainingSeconds: number;
-  completedPomodoros: number;
-  targetPomodoros: number;
-  running: boolean;
-};
-type Board = Record<ColumnId, Task[]>;
-
-const initialColumns: Record<ColumnId, string> = {
-  queued: "Queued",
-  active: "Active Sprint",
-  completed: "Completed",
-};
-
-const initialBoard: Board = {
-  queued: [
-    { id:"task-auth", title:"Ship authentication flow", details:"Finish OAuth callbacks and session edge cases.", assignee:"Maya Chen", avatarColor:"#6366F1", priority:"Critical", durationMinutes:25, remainingSeconds:25*60, completedPomodoros:2, targetPomodoros:4, running:false },
-    { id:"task-dashboard", title:"Design dashboard states", details:"Explore empty, loading, and success layouts.", assignee:"Leo Park", avatarColor:"#06B6D4", priority:"High", durationMinutes:25, remainingSeconds:25*60, completedPomodoros:0, targetPomodoros:3, running:false },
-  ],
-  active: [
-    { id:"task-api", title:"Refactor billing API", details:"Extract invoice logic into isolated services.", assignee:"Noah Kim", avatarColor:"#10B981", priority:"High", durationMinutes:25, remainingSeconds:18*60+42, completedPomodoros:3, targetPomodoros:5, running:false },
-  ],
-  completed: [
-    { id:"task-research", title:"Interview synthesis", details:"Summarize findings from the latest user calls.", assignee:"Iris Wong", avatarColor:"#A855F7", priority:"Normal", durationMinutes:25, remainingSeconds:25*60, completedPomodoros:4, targetPomodoros:4, running:false },
-  ],
-};
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import type { FormEvent, PointerEvent as ReactPointerEvent } from "react";
+import AuthScreen from "./auth-screen";
+import {
+  emptyBoard,
+  getRemainingSeconds,
+  initialColumns,
+  loadFocusBoard,
+  saveFocusBoard,
+} from "../lib/focus-board";
+import { columnIds } from "../lib/focus-board";
+import type { Board, ColumnId, ColumnTitles, Priority, Task } from "../lib/focus-board";
+import { getSupabaseBrowserClient } from "../lib/supabase/client";
+import type { User } from "@supabase/supabase-js";
 
 const columnAccent: Record<ColumnId, string> = { queued:"#6366F1", active:"#06B6D4", completed:"#10B981" };
 
@@ -90,21 +73,33 @@ function allTasks(board:Board) {
   return (Object.keys(board) as ColumnId[]).flatMap((column)=>board[column]);
 }
 
-function OverlayTaskCard({task}:{task:Task}) {
+function boardFingerprint(board:Board,columns:ColumnTitles) {
+  return JSON.stringify({
+    columns,
+    tasks:columnIds.flatMap((column)=>board[column].map((task,position)=>({...task,column,position}))),
+  });
+}
+
+function errorMessage(error:unknown) {
+  return error instanceof Error?error.message:"An unexpected error occurred.";
+}
+
+function OverlayTaskCard({task,now}:{task:Task;now:number}) {
   return (
     <article className={`task-card task-card-overlay ${task.running?"task-running":""}`}>
       <div className="card-topline"><GripVertical size={15}/><span className={`priority priority-${task.priority.toLowerCase()}`}>{task.priority}</span></div>
       <h3>{task.title}</h3>
       <p className="task-details">{task.details}</p>
-      <div className="timer-value-large">{formatTime(task.remainingSeconds)}</div>
+      <div className="timer-value-large">{formatTime(getRemainingSeconds(task,now))}</div>
     </article>
   );
 }
 
 function TaskCard({
-  task,onToggle,onReset,onDelete,onEdit,onPreset,onComplete,
+  task,now,onToggle,onReset,onDelete,onEdit,onPreset,onComplete,
 }:{
   task:Task;
+  now:number;
   onToggle:(id:string)=>void;
   onReset:(id:string)=>void;
   onDelete:(id:string)=>void;
@@ -161,7 +156,7 @@ function TaskCard({
       <div className={`timer-panel ${task.running?"timer-running":""}`}>
         <div className="timer-main">
           {task.running?<span className="live-pulse"/>:<TimerReset size={14}/>}
-          <span className="timer-value" aria-label={`${formatTime(task.remainingSeconds)} remaining`}>{formatTime(task.remainingSeconds)}</span>
+          <span className="timer-value" aria-label={`${formatTime(getRemainingSeconds(task,now))} remaining`}>{formatTime(getRemainingSeconds(task,now))}</span>
         </div>
         <div className="timer-actions">
           <button className="timer-button" aria-label={task.running?`Pause ${task.title}`:`Start ${task.title}`} onClick={()=>onToggle(task.id)}>
@@ -181,9 +176,9 @@ function TaskCard({
 }
 
 function BoardColumn({
-  id,title,tasks,onRename,onToggle,onReset,onDelete,onEdit,onPreset,onComplete,onAdd,
+  id,title,tasks,now,onRename,onToggle,onReset,onDelete,onEdit,onPreset,onComplete,onAdd,
 }:{
-  id:ColumnId;title:string;tasks:Task[];
+  id:ColumnId;title:string;tasks:Task[];now:number;
   onRename:(id:ColumnId,title:string)=>void;
   onToggle:(id:string)=>void;onReset:(id:string)=>void;onDelete:(id:string)=>void;
   onEdit:(task:Task)=>void;onPreset:(id:string,minutes:number)=>void;onComplete:(id:string)=>void;
@@ -220,7 +215,7 @@ function BoardColumn({
       <SortableContext items={tasks.map((task)=>task.id)} strategy={verticalListSortingStrategy}>
         <div className="card-list">
           {tasks.map((task)=>(
-            <TaskCard key={task.id} task={task} onToggle={onToggle} onReset={onReset} onDelete={onDelete} onEdit={onEdit} onPreset={onPreset} onComplete={onComplete}/>
+            <TaskCard key={task.id} task={task} now={now} onToggle={onToggle} onReset={onReset} onDelete={onDelete} onEdit={onEdit} onPreset={onPreset} onComplete={onComplete}/>
           ))}
         </div>
       </SortableContext>
@@ -230,8 +225,19 @@ function BoardColumn({
 }
 
 export default function Home() {
-  const [board,setBoard]=useState<Board>(initialBoard);
-  const [columns,setColumns]=useState(initialColumns);
+  const client=useMemo(()=>getSupabaseBrowserClient(),[]);
+  const [user,setUser]=useState<User|null>(null);
+  const [authLoading,setAuthLoading]=useState(()=>client!==null);
+  const [board,setBoard]=useState<Board>(emptyBoard);
+  const [columns,setColumns]=useState<ColumnTitles>(initialColumns);
+  const [loadedUserId,setLoadedUserId]=useState<string|null>(null);
+  const [boardError,setBoardError]=useState("");
+  const [syncError,setSyncError]=useState("");
+  const [loadVersion,setLoadVersion]=useState(0);
+  const [now,setNow]=useState(0);
+  const boardRef=useRef(board);
+  const saveQueue=useRef<Promise<void>>(Promise.resolve());
+  const lastSavedFingerprint=useRef("");
   const [theme,setTheme]=useState<"dark"|"light">("dark");
   const mounted=useSyncExternalStore(()=>()=>{},()=>true,()=>false);
   const [activeId,setActiveId]=useState<string|null>(null);
@@ -244,22 +250,106 @@ export default function Home() {
   );
 
   useEffect(()=>{document.documentElement.dataset.theme=theme},[theme]);
+  useEffect(()=>{boardRef.current=board},[board]);
+
+  useEffect(()=>{
+    if(!client)return;
+
+    let active=true;
+    const {data:{subscription}}=client.auth.onAuthStateChange((_event,session)=>{
+      if(active){
+        setUser(session?.user??null);
+        setBoardError("");
+        if(!session){
+          setLoadedUserId(null);
+          setBoard(emptyBoard());
+          setColumns(initialColumns);
+        }
+        setAuthLoading(false);
+      }
+    });
+    client.auth.getSession().then(({data,error})=>{
+      if(!active)return;
+      if(error)setBoardError(`Could not check your session: ${error.message}`);
+      else setBoardError("");
+      setUser(data.session?.user??null);
+      setAuthLoading(false);
+    }).catch((error:unknown)=>{
+      if(!active)return;
+      setBoardError(`Could not check your session: ${errorMessage(error)}`);
+      setAuthLoading(false);
+    });
+
+    return()=>{
+      active=false;
+      subscription.unsubscribe();
+    };
+  },[client]);
+
+  const userId=user?.id;
+  useEffect(()=>{
+    if(!client||!userId)return;
+
+    let active=true;
+    loadFocusBoard(client,userId).then(({board:loadedBoard,columns:loadedColumns})=>{
+      if(!active)return;
+      setBoard(loadedBoard);
+      setColumns(loadedColumns);
+      lastSavedFingerprint.current="";
+      setBoardError("");
+      setLoadedUserId(userId);
+    }).catch((error:unknown)=>{
+      if(active)setBoardError(errorMessage(error));
+    });
+
+    return()=>{active=false};
+  },[client,userId,loadVersion]);
+
+  const boardReady=Boolean(userId&&loadedUserId===userId);
+  useEffect(()=>{
+    if(!boardReady||!client||!userId)return;
+    const fingerprint=boardFingerprint(board,columns);
+    if(fingerprint===lastSavedFingerprint.current)return;
+
+    const boardSnapshot=board;
+    const columnsSnapshot=columns;
+    const timeout=window.setTimeout(()=>{
+      const persist=async()=>{
+        try{
+          await saveFocusBoard(client,userId,boardSnapshot,columnsSnapshot);
+          lastSavedFingerprint.current=fingerprint;
+          setSyncError("");
+        }catch(error){
+          setSyncError(`Could not save your board: ${errorMessage(error)}`);
+        }
+      };
+      saveQueue.current=saveQueue.current.then(persist,persist);
+    },350);
+
+    return()=>window.clearTimeout(timeout);
+  },[board,boardReady,client,columns,userId]);
+
   useEffect(()=>{
     const interval=window.setInterval(()=>{
+      const timestamp=Date.now();
+      setNow(timestamp);
+      const expiredIds=allTasks(boardRef.current)
+        .filter((task)=>task.running&&getRemainingSeconds(task,timestamp)===0)
+        .map((task)=>task.id);
+      if(expiredIds.length===0)return;
+
       setBoard((current)=>{
-        let changed=false;
         const next={...current};
-        (Object.keys(next) as ColumnId[]).forEach((column)=>{
-          next[column]=next[column].map((task)=>{
-            if(!task.running)return task;
-            changed=true;
-            if(task.remainingSeconds<=1){
-              return {...task,running:false,remainingSeconds:task.durationMinutes*60,completedPomodoros:task.completedPomodoros+1};
-            }
-            return {...task,remainingSeconds:task.remainingSeconds-1};
-          });
-        });
-        return changed?next:current;
+        for(const column of columnIds){
+          next[column]=next[column].map((task)=>expiredIds.includes(task.id)?{
+            ...task,
+            running:false,
+            timerStartedAt:null,
+            remainingSeconds:task.durationMinutes*60,
+            completedPomodoros:task.completedPomodoros+1,
+          }:task);
+        }
+        return next;
       });
     },1000);
     return()=>window.clearInterval(interval);
@@ -280,18 +370,30 @@ export default function Home() {
   }
 
   function toggleTimer(taskId:string) {
+    const timestamp=Date.now();
     setBoard((current)=>{
       const next={...current};
-      (Object.keys(next) as ColumnId[]).forEach((column)=>{
-        next[column]=next[column].map((task)=>task.id===taskId?{...task,running:!task.running}:runningTask&&task.running?{...task,running:false}:task);
-      });
+      for(const column of columnIds){
+        next[column]=next[column].map((task)=>{
+          if(task.id===taskId){
+            if(task.running){
+              return {...task,running:false,timerStartedAt:null,remainingSeconds:getRemainingSeconds(task,timestamp)};
+            }
+            return {...task,running:true,timerStartedAt:new Date(timestamp).toISOString()};
+          }
+          if(task.running){
+            return {...task,running:false,timerStartedAt:null,remainingSeconds:getRemainingSeconds(task,timestamp)};
+          }
+          return task;
+        });
+      }
       return next;
     });
   }
 
-  function resetTimer(taskId:string){updateTask(taskId,(task)=>({...task,running:false,remainingSeconds:task.durationMinutes*60}))}
-  function presetTimer(taskId:string,minutes:number){updateTask(taskId,(task)=>({...task,running:false,durationMinutes:minutes,remainingSeconds:minutes*60}))}
-  function completeBlock(taskId:string){updateTask(taskId,(task)=>({...task,running:false,completedPomodoros:task.completedPomodoros+1,remainingSeconds:task.durationMinutes*60}))}
+  function resetTimer(taskId:string){updateTask(taskId,(task)=>({...task,running:false,timerStartedAt:null,remainingSeconds:task.durationMinutes*60}))}
+  function presetTimer(taskId:string,minutes:number){updateTask(taskId,(task)=>({...task,running:false,timerStartedAt:null,durationMinutes:minutes,remainingSeconds:minutes*60}))}
+  function completeBlock(taskId:string){updateTask(taskId,(task)=>({...task,running:false,timerStartedAt:null,completedPomodoros:task.completedPomodoros+1,remainingSeconds:task.durationMinutes*60}))}
   function deleteTask(taskId:string){setBoard((current)=>{const next={...current};(Object.keys(next) as ColumnId[]).forEach((column)=>{next[column]=next[column].filter((task)=>task.id!==taskId)});return next})}
 
   function openNewEditor() {
@@ -312,9 +414,9 @@ export default function Home() {
     const duration=Math.max(1,Number(draft.duration)||25);
     const target=Math.max(1,Number(draft.target)||1);
     if(editorTask){
-      updateTask(editorTask.id,(task)=>({...task,title:draft.title.trim(),details:draft.details.trim(),assignee:draft.assignee.trim()||"Unassigned",priority:draft.priority,durationMinutes:duration,targetPomodoros:target,remainingSeconds:task.id===editorTask.id?duration*60:task.remainingSeconds}));
+      updateTask(editorTask.id,(task)=>({...task,title:draft.title.trim(),details:draft.details.trim(),assignee:draft.assignee.trim()||"Unassigned",priority:draft.priority,durationMinutes:duration,targetPomodoros:target,remainingSeconds:duration*60,running:false,timerStartedAt:null}));
     }else{
-      const task:Task={id:`task-${Date.now()}`,title:draft.title.trim(),details:draft.details.trim()||"No additional notes",assignee:draft.assignee.trim()||"Unassigned",avatarColor:"#6366F1",priority:draft.priority,durationMinutes:duration,remainingSeconds:duration*60,completedPomodoros:0,targetPomodoros:target,running:false};
+      const task:Task={id:crypto.randomUUID(),title:draft.title.trim(),details:draft.details.trim(),assignee:draft.assignee.trim()||"Unassigned",avatarColor:"#6366F1",priority:draft.priority,durationMinutes:duration,remainingSeconds:duration*60,completedPomodoros:0,targetPomodoros:target,running:false,timerStartedAt:null};
       setBoard((current)=>({...current,queued:[task,...current.queued]}));
     }
     setEditorOpen(false);
@@ -349,6 +451,37 @@ export default function Home() {
 
   const activeTask=activeId?tasks.find((task)=>task.id===activeId)??null:null;
 
+  if(authLoading){
+    return <main className="auth-shell"><p role="status">Checking your sign-in...</p></main>;
+  }
+  if(!user){
+    return <AuthScreen client={client} initialError={boardError}/>;
+  }
+  if(boardError){
+    return (
+      <main className="auth-shell">
+        <section className="auth-card">
+          <h1>Could not load your board</h1>
+          <p className="auth-error" role="alert">{boardError}</p>
+          <button className="add-primary auth-submit" onClick={()=>setLoadVersion((version)=>version+1)}>Try again</button>
+        </section>
+      </main>
+    );
+  }
+  if(!boardReady){
+    return <main className="auth-shell"><p role="status">Loading your private board...</p></main>;
+  }
+
+  async function signOut() {
+    if(!client)return;
+    try{
+      const {error}=await client.auth.signOut();
+      if(error)throw error;
+    }catch(error){
+      setSyncError(`Could not sign out: ${errorMessage(error)}`);
+    }
+  }
+
   return (
     <main className="app-shell">
       <header className="status-bar">
@@ -357,7 +490,7 @@ export default function Home() {
           {runningTask?<>
             <span className="live-pulse"/>
             <div><span className="banner-label">In focus</span><strong>{runningTask.title}</strong></div>
-            <span className="banner-time">{formatTime(runningTask.remainingSeconds)}</span>
+            <span className="banner-time">{formatTime(getRemainingSeconds(runningTask,now))}</span>
             <button aria-label={`Pause ${runningTask.title}`} onClick={()=>toggleTimer(runningTask.id)}><Pause size={13}/></button>
             <button aria-label={`Add pomodoro to ${runningTask.title}`} onClick={()=>completeBlock(runningTask.id)}><Plus size={13}/><span>Pomodoro</span></button>
           </>:<>
@@ -367,6 +500,8 @@ export default function Home() {
         </div>
         <div className="header-actions">
           <div className="session-count"><span>Session</span><strong>{completedTotal}</strong></div>
+          <span className="user-email" title={user.email??""}>{user.email}</span>
+          <button className="sign-out-button" onClick={signOut}>Sign out</button>
           <button className="add-primary" onClick={openNewEditor}><Plus size={15}/>Add task</button>
           <button className="theme-toggle" onClick={()=>setTheme((current)=>current==="dark"?"light":"dark")} aria-label={`Switch to ${theme==="dark"?"light":"dark"} mode`}>
             {theme==="dark"?<Moon size={16}/>:<Sun size={16}/>}
@@ -374,14 +509,16 @@ export default function Home() {
         </div>
       </header>
 
+      {syncError&&<p className="sync-error" role="alert">{syncError}</p>}
+
       {mounted?<DndContext sensors={sensors} collisionDetection={closestCorners} onDragStart={handleDragStart} onDragOver={handleDragOver} onDragEnd={handleDragEnd} onDragCancel={()=>setActiveId(null)}>
         <div className="board">
-          {(Object.keys(initialColumns) as ColumnId[]).map((id)=>(
-            <BoardColumn key={id} id={id} title={columns[id]} tasks={board[id]} onRename={(columnId,title)=>setColumns((current)=>({...current,[columnId]:title}))}
+          {columnIds.map((id)=>(
+            <BoardColumn key={id} id={id} title={columns[id]} tasks={board[id]} now={now} onRename={(columnId,title)=>setColumns((current)=>({...current,[columnId]:title}))}
               onToggle={toggleTimer} onReset={resetTimer} onDelete={deleteTask} onEdit={openEditEditor} onPreset={presetTimer} onComplete={completeBlock} onAdd={()=>openNewEditor()}/>
           ))}
         </div>
-        <DragOverlay>{activeTask?<OverlayTaskCard task={activeTask}/>:null}</DragOverlay>
+        <DragOverlay>{activeTask?<OverlayTaskCard task={activeTask} now={now}/>:null}</DragOverlay>
       </DndContext>:<div className="board" aria-label="Loading focus board"/>}
 
       {editorOpen&&(
